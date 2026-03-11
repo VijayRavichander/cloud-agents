@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@daytonaio/sdk": "^0.148.0",
+    "e2b": "^2.14.1",
     "@inngest/agent-kit": "^0.13.2",
     "@repo/db": "workspace:*",
     "@repo/ui": "workspace:*",

@@ -1,94 +1,161 @@
+import { Sandbox } from "e2b";
 import { inngest } from "./client";
-import { openai, createAgent, createTool, createNetwork } from "@inngest/agent-kit";
-import { Sandbox } from "@e2b/code-interpreter";
-import { z } from "zod";
-import { getSandbox, lastAssistantTextMessageContent } from "./utils";
+import { updateRun } from "@/lib/run-store";
 
-const model = openai({
-  model: "MiniMaxAI/MiniMax-M2.5",
-  apiKey: process.env.DEEP_INFRA_API_KEY,
-  baseUrl: "https://api.deepinfra.com/v1/openai",
-});
+const DEFAULT_TEMPLATE = process.env.E2B_CLAUDE_TEMPLATE ?? "claude";
+const APP_DIRECTORY = "/home/user/app";
+const SANDBOX_TIMEOUT_MS = 20 * 60 * 1000;
+const CLAUDE_TIMEOUT_MS = SANDBOX_TIMEOUT_MS;
 
+function getClaudeEnv() {
+  const envs: Record<string, string> = {};
 
-export const helloWorld = inngest.createFunction(
-  { id: "hello-world" },
-  { event: "test/hello.world" },
+  if (process.env.ANTHROPIC_API_KEY) {
+    envs.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+  }
+
+  if (process.env.CLAUDE_CODE_BASE_URL) {
+    envs.ANTHROPIC_BASE_URL = process.env.CLAUDE_CODE_BASE_URL;
+  }
+
+  if (process.env.CLAUDE_CODE_AUTH_TOKEN) {
+    envs.ANTHROPIC_AUTH_TOKEN = process.env.CLAUDE_CODE_AUTH_TOKEN;
+  }
+
+  if (process.env.CLAUDE_CODE_MODEL) {
+    envs.ANTHROPIC_MODEL = process.env.CLAUDE_CODE_MODEL;
+  }
+
+  if (process.env.CLAUDE_CODE_DEFAULT_SONNET_MODEL) {
+    envs.ANTHROPIC_DEFAULT_SONNET_MODEL = process.env.CLAUDE_CODE_DEFAULT_SONNET_MODEL;
+  }
+
+  if (process.env.CLAUDE_CODE_DEFAULT_OPUS_MODEL) {
+    envs.ANTHROPIC_DEFAULT_OPUS_MODEL = process.env.CLAUDE_CODE_DEFAULT_OPUS_MODEL;
+  }
+
+  if (!envs.ANTHROPIC_API_KEY && !(envs.ANTHROPIC_BASE_URL && envs.ANTHROPIC_AUTH_TOKEN)) {
+    throw new Error(
+      "Missing Claude credentials. Set ANTHROPIC_API_KEY or CLAUDE_CODE_BASE_URL + CLAUDE_CODE_AUTH_TOKEN."
+    );
+  }
+
+  return envs;
+}
+
+function buildTaskPrompt(prompt: string) {
+  return [
+    `You are running inside an E2B sandbox.`,
+    `Create a fresh web app inside ${APP_DIRECTORY}.`,
+    `Use the simplest stack available in the environment.`,
+    `The finished app must be accessible on port 3000.`,
+    `Install dependencies, start the app, and leave the server running in the background before finishing.`,
+    `Do not modify files outside ${APP_DIRECTORY}.`,
+    `At the end, print a short summary of what you built and how to access it.`,
+    ``,
+    `User request:`,
+    prompt,
+  ].join("\n");
+}
+
+async function waitForPreview(sandbox: Sandbox) {
+  try {
+    await sandbox.commands.run(
+      `bash -lc 'for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/3000) >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'`,
+      {
+        timeoutMs: 65_000,
+      }
+    );
+  } catch {
+    return false;
+  }
+
+  return true;
+}
+
+export const claudeRunRequested = inngest.createFunction(
+  { id: "claude-run-requested" },
+  { event: "claude/run.requested" },
   async ({ event, step }) => {
-    const sandboxId = await step.run("get-sandbox-id", async () => {
-      const sandbox = await Sandbox.create("vijaypreetham1/codegen-test-0");
-      return sandbox.sandboxId;
+    const { prompt, runId } = event.data as {
+      prompt: string;
+      runId: string;
+    };
+
+    updateRun(runId, {
+      status: "running",
     });
 
-    const codeAgent = createAgent({
-      name: "Agent",
-      system: "You are a coding agent. You need to create next js app",
-      model,
-      tools: [
-        createTool({
-          name: "terminal", 
-          description: "Use the terminal to run your commands for search, read, write, update and anything you see fit", 
-          parameters: z.object({
-            command: z.string(),
-          }), 
-          handler: async ({command}, {step}) => {
-              return await step?.run("terminal", async () => {
-                const buffers = {stdout: "", stderr: ""};
-                try {
-                  const sandbox = await getSandbox(sandboxId);
-                  const result = await sandbox.commands.run(command, {
-                    onStdout: (data: string) => {
-                      buffers.stdout += data;
-                    }, 
-                    onStderr: (data: string) => {
-                      buffers.stderr += data;
-                    }
-                  }); 
+    let stdout = "";
+    let stderr = "";
 
-                  return result.stdout;
-                } catch (error) {
-                  buffers.stderr += error instanceof Error ? error.message : String(error);
-                  return `Error: ${buffers.stderr}`;
-                }
-              })
+    try {
+      const sandboxId = await step.run("create-sandbox", async () => {
+        const sandbox = await Sandbox.create(DEFAULT_TEMPLATE, {
+          envs: getClaudeEnv(),
+          timeoutMs: SANDBOX_TIMEOUT_MS,
+        });
+
+        return sandbox.sandboxId;
+      });
+
+      updateRun(runId, {
+        sandboxId,
+      });
+
+      const claudeResult = await step.run("run-claude", async () => {
+        const sandbox = await Sandbox.connect(sandboxId);
+
+        return sandbox.commands.run(
+          `bash -lc 'mkdir -p "${APP_DIRECTORY}" && cd "${APP_DIRECTORY}" && claude --dangerously-skip-permissions -p "$TASK_PROMPT"'`,
+          {
+            envs: {
+              ...getClaudeEnv(),
+              TASK_PROMPT: buildTaskPrompt(prompt),
+            },
+            timeoutMs: CLAUDE_TIMEOUT_MS,
+            onStdout: (chunk) => {
+              stdout += chunk;
+            },
+            onStderr: (chunk) => {
+              stderr += chunk;
+            },
           }
-        }), 
-      ], 
-      lifecycle: {
-        onResponse: async ({result, network}) => {
-            const lastAssistantMessageText = lastAssistantTextMessageContent(result);
-            if (lastAssistantMessageText && network){
-              if(lastAssistantMessageText.includes('<turn_end>')){
-                network.state.data.summary = lastAssistantMessageText;
-              }
-            }
+        );
+      });
 
-            return result;
-        }
-      }
-    });
+      const previewReady = await step.run("wait-for-preview", async () => {
+        const sandbox = await Sandbox.connect(sandboxId);
+        return waitForPreview(sandbox);
+      });
 
-    const network = createNetwork({
-      name: "codgen-test-0-network", 
-      agents: [codeAgent], 
-      maxIter: 20, 
-      router: async ({network}) => {
-        const summary = network.state.data.summary;
+      const sandboxUrl = await step.run("get-sandbox-url", async () => {
+        const sandbox = await Sandbox.connect(sandboxId);
+        return `https://${sandbox.getHost(3000)}`;
+      });
 
-        if(summary) return;
+      updateRun(runId, {
+        status: "completed",
+        sandboxUrl,
+        stdout: claudeResult.stdout || stdout,
+        stderr: previewReady ? claudeResult.stderr || stderr : `${claudeResult.stderr || stderr}\nPreview did not confirm on port 3000, but the sandbox URL was still generated.`.trim(),
+      });
 
-        return codeAgent;
-      }
-    })
+      return {
+        sandboxId,
+        sandboxUrl,
+        stdout: claudeResult.stdout,
+        stderr: claudeResult.stderr,
+      };
+    } catch (error) {
+      updateRun(runId, {
+        status: "failed",
+        stdout: stdout || undefined,
+        stderr: stderr || undefined,
+        error: error instanceof Error ? error.message : "Claude run failed.",
+      });
 
-    const result = await network.run(event.data.prompt);
-
-    const sandboxUrl = await step.run("get-sandbox-url", async () => {
-      const sandbox = await getSandbox(sandboxId);
-      const host = sandbox.getHost(3000);
-      return `https://${host}`;
-    });
-
-    return { result, sandboxUrl };
+      throw error;
+    }
   },
 );
