@@ -1,6 +1,16 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
   "ui": "tui",
+  "globalEnv": [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_AUTH_TOKEN",
+    "CLAUDE_CODE_BASE_URL",
+    "CLAUDE_CODE_DEFAULT_OPUS_MODEL",
+    "CLAUDE_CODE_DEFAULT_SONNET_MODEL",
+    "CLAUDE_CODE_MODEL",
+    "DAYTONA_API_KEY",
+    "E2B_CLAUDE_TEMPLATE"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
